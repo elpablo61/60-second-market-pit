@@ -1,0 +1,6 @@
+target/
+node_modules/
+*.json.keypair
+target-deploy-keypair.json
+.devnet-wallet.json
+.draft-lease.json
