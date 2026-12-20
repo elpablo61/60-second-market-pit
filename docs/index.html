@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>60-Second Market Pit — MagicBlock Ephemeral Rollup</title>
+<style>
+  body{font-family:ui-monospace,Menlo,monospace;background:#0b0e14;color:#e6e6e6;
+    margin:0;display:flex;justify-content:center}
+  main{max-width:760px;width:94%;padding:24px 0 60px}
+  h1{font-size:26px;margin:0 0 4px} .sub{color:#8b93a7;margin-bottom:18px}
+  canvas{width:100%;height:260px;background:#11151f;border:1px solid #232a3a;border-radius:10px}
+  .row{display:flex;gap:10px;flex-wrap:wrap;margin:14px 0}
+  button{font:inherit;padding:12px 20px;border-radius:8px;border:1px solid #2b3348;
+    background:#171c28;color:#e6e6e6;cursor:pointer}
+  button:disabled{opacity:.4;cursor:default}
+  .long{background:#0d3b26}.short{background:#3b0d16}.active{outline:2px solid #ffd166}
+  .stats{display:flex;gap:22px;flex-wrap:wrap;font-size:18px}
+  .stats b{display:block;font-size:26px}
+  #log{white-space:pre-wrap;color:#8b93a7;font-size:12px;margin-top:16px;max-height:180px;overflow:auto}
+  a{color:#7cc7ff}
+</style>
+</head>
+<body>
+<main>
+  <h1>⏱️ 60-Second Market Pit</h1>
+  <div class="sub">You vs the bot. One synthetic market, 60 ticks, every tick a
+  zero-fee transaction inside a MagicBlock Ephemeral Rollup on Solana devnet.
+  Flip LONG / SHORT any time — score += position × price move, settled
+  on-chain per tick, committed back to Solana at the bell.</div>
+
+  <div class="stats">
+    <div>Price<b id="price">$100.00</b></div>
+    <div>Time<b id="time">60</b></div>
+    <div>You<b id="pscore">0</b></div>
+    <div>Bot 🤖<b id="bscore">0</b></div>
+    <div>Position<b id="pos">FLAT</b></div>
+  </div>
+
+  <canvas id="chart" width="720" height="260"></canvas>
+
+  <div class="row">
+    <button id="start">▶ Start round (devnet)</button>
+    <button id="long" class="long" disabled>LONG ▲</button>
+    <button id="flat" disabled>FLAT ■</button>
+    <button id="short" class="short" disabled>SHORT ▼</button>
+  </div>
+  <div id="status">Session wallet is generated in your browser and funded with 0.02 devnet SOL from your wallet (one approval) so flips/ticks need no popups. ER ticks are zero-fee.</div>
+  <div id="log"></div>
+</main>
+
+<script type="module">
+import { Connection, Keypair, PublicKey, Transaction, TransactionInstruction,
+  SystemProgram, LAMPORTS_PER_SOL }
+  from "https://esm.sh/@solana/web3.js@1.98.0";
+
+const PROGRAM_ID = new PublicKey("9Vdmi2AdgdozzpB8PCVdktLMjvTmGHPdGBt9ogAxRnuV");
+const DELEGATION = new PublicKey("DELeGGvXpWV2fqJUhqcF5ZSYMS4JTLjteaAMARRSaeSh");
+const MAGIC = new PublicKey("Magic11111111111111111111111111111111111111");
+const MAGIC_CTX = new PublicKey("MagicContext1111111111111111111111111111111");
+const VALIDATOR = new PublicKey("MAS1Dt9qreoRMQ14YQuhg8UTZMMzDdKhmkZMECCzk57");
+const base = new Connection("https://api.devnet.solana.com", "confirmed");
+const er = new Connection("https://devnet-as.magicblock.app", "confirmed");
+const $ = (id) => document.getElementById(id);
+const log = (m) => { $("log").textContent += m + "\n"; $("log").scrollTop = 1e9; };
+
+const disc = async (name) => new Uint8Array(
+  await crypto.subtle.digest("SHA-256", new TextEncoder().encode("global:" + name))
+).slice(0, 8);
+const i64 = (v) => { const b = new ArrayBuffer(8); new DataView(b).setBigInt64(0, BigInt(v), true); return new Uint8Array(b); };
+const u64 = (v) => { const b = new ArrayBuffer(8); new DataView(b).setBigUint64(0, BigInt(v), true); return new Uint8Array(b); };
+const cat = (...a) => { const o = new Uint8Array(a.reduce((n, x) => n + x.length, 0));
+  let k = 0; for (const x of a) { o.set(x, k); k += x.length; } return o; };
+const meta = (pubkey, s = false, w = false) => ({ pubkey, isSigner: s, isWritable: w });
+async function ix(name, keys, data = new Uint8Array()) {
+  return new TransactionInstruction({ programId: PROGRAM_ID, keys,
+    data: cat(await disc(name), data) });
+}
+
+let wallet, round, prices = [10000], pos = 0, botPos = 0, tick = 0, seed = 0;
+let pScore = 0, bScore = 0, timer = null, busy = false;
+
+function pdas() {
+  const [r] = PublicKey.findProgramAddressSync(
+    [new TextEncoder().encode("round"), wallet.publicKey.toBuffer()], PROGRAM_ID);
+  const [buffer] = PublicKey.findProgramAddressSync(
+    [new TextEncoder().encode("buffer"), r.toBuffer()], PROGRAM_ID);
+  const [record] = PublicKey.findProgramAddressSync(
+    [new TextEncoder().encode("delegation"), r.toBuffer()], DELEGATION);
+  const [metadata] = PublicKey.findProgramAddressSync(
+    [new TextEncoder().encode("delegation-metadata"), r.toBuffer()], DELEGATION);
+  return { r, buffer, record, metadata };
+}
+async function send(conn, instruction, label, wait = true) {
+  const tx = new Transaction().add(instruction);
+  tx.feePayer = wallet.publicKey;
+  tx.recentBlockhash = (await conn.getLatestBlockhash("confirmed")).blockhash;
+  tx.sign(wallet);
+  const sig = await conn.sendRawTransaction(tx.serialize());
+  log(`${label} ${sig.slice(0, 16)}…`);
+  if (!wait) return sig;
+  for (let i = 0; i < 60; i++) {
+    const st = (await conn.getSignatureStatuses([sig])).value[0];
+    if (st?.err) throw new Error(label + " failed " + JSON.stringify(st.err));
+    if (st && ["confirmed", "finalized"].includes(st.confirmationStatus)) return sig;
+    await new Promise((r) => setTimeout(r, 700));
+  }
+  throw new Error(label + " not confirmed");
+}
+function draw() {
+  const c = $("chart"), x = c.getContext("2d");
+  x.clearRect(0, 0, c.width, c.height);
+  const min = Math.min(...prices) - 30, max = Math.max(...prices) + 30;
+  x.strokeStyle = "#ffd166"; x.lineWidth = 2; x.beginPath();
+  prices.forEach((p, i) => {
+    const px = 10 + (c.width - 20) * i / 60;
+    const py = c.height - 10 - (c.height - 20) * (p - min) / (max - min);
+    i ? x.lineTo(px, py) : x.moveTo(px, py);
+  });
+  x.stroke();
+  $("price").textContent = "$" + (prices[prices.length - 1] / 100).toFixed(2);
+  $("pscore").textContent = pScore; $("bscore").textContent = bScore;
+  $("time").textContent = 60 - tick;
+  $("pos").textContent = pos > 0 ? "LONG ▲" : pos < 0 ? "SHORT ▼" : "FLAT";
+}
+async function flip(p) {
+  if (!round || busy) return;
+  pos = p; draw();
+  try { await send(er, await ix("flip",
+    [meta(round, false, true), meta(wallet.publicKey, true)],
+    new Uint8Array([p & 0xff])), "flip", false); }
+  catch (e) { log("flip failed: " + e.message); }
+}
+$("long").onclick = () => flip(1);
+$("flat").onclick = () => flip(0);
+$("short").onclick = () => flip(-1);
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  try {
+    wallet = Keypair.generate();
+    const { r, buffer, record, metadata } = pdas(); round = r;
+    log("wallet " + wallet.publicKey.toBase58());
+    log("round PDA " + round.toBase58());
+    // RPC airdrop is closed on devnet: fund the session wallet from a
+    // connected wallet (one approval, 0.02 devnet SOL), else manual faucet.
+    if (window.solana?.isPhantom) {
+      $("status").textContent = "Connect wallet to fund session (0.02 devnet SOL)…";
+      await window.solana.connect();
+      const fund = new Transaction().add(SystemProgram.transfer({
+        fromPubkey: window.solana.publicKey, toPubkey: wallet.publicKey,
+        lamports: 0.02 * LAMPORTS_PER_SOL }));
+      fund.feePayer = window.solana.publicKey;
+      fund.recentBlockhash = (await base.getLatestBlockhash()).blockhash;
+      const { signature } = await window.solana.signAndSendTransaction(fund);
+      log("fund " + signature.slice(0, 16) + "…");
+    } else {
+      $("status").innerHTML = "No Phantom found. Send 0.02 devnet SOL to "
+        + wallet.publicKey.toBase58()
+        + ' via <a href="https://faucet.solana.com" target="_blank">faucet.solana.com</a>, waiting…';
+    }
+    for (let i = 0; i < 120; i++) {
+      if (await base.getBalance(wallet.publicKey) >= 0.01 * LAMPORTS_PER_SOL) break;
+      await new Promise((r) => setTimeout(r, 2000));
+      if (i === 119) throw new Error("session wallet not funded");
+    }
+    seed = Math.floor(Math.random() * 1e9);
+    $("status").textContent = "Initializing round on Solana devnet…";
+    await send(base, await ix("initialize",
+      [meta(round, false, true), meta(wallet.publicKey, true, true),
+       meta(SystemProgram.programId)], u64(seed)), "initialize");
+    $("status").textContent = "Delegating round to Ephemeral Rollup…";
+    await send(base, await ix("delegate",
+      [meta(wallet.publicKey, true), meta(buffer, false, true),
+       meta(record, false, true), meta(metadata, false, true),
+       meta(round, false, true), meta(PROGRAM_ID), meta(DELEGATION),
+       meta(SystemProgram.programId), meta(VALIDATOR)]), "delegate");
+    prices = [10000]; pos = 0; botPos = 0; tick = 0; pScore = 0; bScore = 0;
+    ["long", "flat", "short"].forEach((id) => $(id).disabled = false);
+    $("status").textContent = "LIVE in the Ephemeral Rollup — flip away!";
+    draw();
+    timer = setInterval(async () => {
+      if (busy) return; busy = true;
+      try {
+        // synthetic walk + momentum bot, deterministic from seed
+        const delta = Math.round(Math.sin(seed + tick * 1.7) * 35
+          + Math.cos(seed / 7 + tick * 0.6) * 25);
+        if (tick % 7 === 0) botPos = delta >= 0 ? 1 : -1;
+        await send(er, await ix("tick",
+          [meta(round, false, true), meta(wallet.publicKey, true)],
+          cat(i64(delta), new Uint8Array([botPos & 0xff]))), `tick ${tick + 1}`, false);
+        prices.push(prices[prices.length - 1] + delta);
+        pScore += pos * delta; bScore += botPos * delta; tick++;
+        draw();
+        if (tick >= 60) {
+          clearInterval(timer);
+          ["long", "flat", "short"].forEach((id) => $(id).disabled = true);
+          $("status").textContent = "Bell! Committing + undelegating to Solana…";
+          const s = await send(er, await ix("settle",
+            [meta(wallet.publicKey, true, true), meta(round, false, true),
+             meta(MAGIC), meta(MAGIC_CTX, false, true)]), "settle");
+          $("status").innerHTML =
+            (pScore > bScore ? "🏆 You win " : pScore < bScore ? "🤖 Bot wins " : "🤝 Draw ")
+            + `${pScore} vs ${bScore}. Final state committed to Solana devnet. `
+            + `<a href="https://explorer.solana.com/address/${round.toBase58()}?cluster=devnet" target="_blank">Round account ↗</a>`;
+          $("start").disabled = false;
+        }
+      } catch (e) { log("tick failed: " + e.message); }
+      busy = false;
+    }, 1000);
+  } catch (e) {
+    $("status").textContent = "Failed: " + e.message;
+    $("start").disabled = false;
+  }
+};
+draw();
+</script>
+</body>
+</html>
