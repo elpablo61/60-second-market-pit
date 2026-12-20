@@ -4,7 +4,7 @@ A real-time trading game that runs **entirely inside a MagicBlock
 Ephemeral Rollup** on Solana devnet. Built for Solana Blitz v11
 "Play the Market".
 
-**Play:** open `app/index.html` (any static host) → Start round →
+**Play:** **https://elpablo61.github.io/60-second-market-pit/** (or open `app/index.html`) → Start round →
 flip **LONG / SHORT / FLAT** against a momentum bot for 60 seconds.
 
 ## How it works
